@@ -74,10 +74,62 @@ iframe{display:block;width:100%;height:calc(100% - 53px);border:0;background:#ff
 </body></html>`;
 }
 
+
+// ---- PWA support: icons, manifest, service worker ----
+const CRC = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const td = Buffer.concat([Buffer.from(type), data]); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td)); return Buffer.concat([len, td, crc]); };
+const iconCache = {};
+function makeIcon(size) {
+  if (iconCache[size]) return iconCache[size];
+  const T = [[0.38, 0.28], [0.38, 0.72], [0.74, 0.5]];
+  const inside = (x, y) => { const sg = (a, b) => (x - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (y - b[1]); const d1 = sg(T[0], T[1]), d2 = sg(T[1], T[2]), d3 = sg(T[2], T[0]); return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0)); };
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let y = 0; y < size; y++) {
+    raw[y * (size * 4 + 1)] = 0;
+    for (let x = 0; x < size; x++) {
+      let cov = 0;
+      for (let sy = 0; sy < 2; sy++) for (let sx = 0; sx < 2; sx++) if (inside((x + (sx + 0.5) / 2) / size, (y + (sy + 0.5) / 2) / size)) cov++;
+      cov /= 4;
+      const t = (x + y) / (2 * size), o = y * (size * 4 + 1) + 1 + x * 4;
+      raw[o] = Math.round((0xd9 + (0x6a - 0xd9) * t) * (1 - cov) + 255 * cov);
+      raw[o + 1] = Math.round((0x53 + (0x4b - 0x53) * t) * (1 - cov) + 255 * cov);
+      raw[o + 2] = Math.round((0x1e + (0xd8 - 0x1e) * t) * (1 - cov) + 255 * cov);
+      raw[o + 3] = 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4); ihdr[8] = 8; ihdr[9] = 6;
+  return (iconCache[size] = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]));
+}
+const customIcon = path.join(__dirname, 'icon.png'); // put your own 512x512 icon.png next to server.js to replace the default
+const iconBuf = (size) => (fs.existsSync(customIcon) ? fs.readFileSync(customIcon) : makeIcon(size));
+const MANIFEST = () => JSON.stringify({
+  id: '/', name: SITE, short_name: SITE.slice(0, 12), description: 'Play games right in your browser.',
+  start_url: '/', scope: '/', display: 'standalone', orientation: 'any', categories: ['games', 'entertainment'],
+  background_color: '#161614', theme_color: '#d9531e',
+  icons: [
+    { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+  ],
+});
+const SW = `const C='shelf-v1';
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['/'])).catch(()=>{}))});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
+self.addEventListener('fetch',e=>{
+  const r=e.request;if(r.method!=='GET')return;
+  const u=new URL(r.url);if(u.origin!==location.origin)return;
+  if(r.mode==='navigate'&&u.pathname==='/'){e.respondWith(fetch(r).then(x=>{const c=x.clone();caches.open(C).then(k=>k.put('/',c));return x}).catch(()=>caches.match('/')));}
+});`;
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   let m;
+
+  if (req.method === 'GET' && p === '/manifest.webmanifest') return send(res, 200, MANIFEST(), 'application/manifest+json');
+  if (req.method === 'GET' && p === '/sw.js') { res.writeHead(200, { 'Content-Type': 'text/javascript', 'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache' }); return res.end(SW); }
+  if (req.method === 'GET' && (m = p.match(/^\/icon-(192|512)\.png$/))) { const b = iconBuf(Number(m[1])); res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': b.length, 'Cache-Control': 'public, max-age=86400' }); return res.end(b); }
 
   if (req.method === 'GET' && p === '/') return send(res, 200, PAGE.replace(/__SITE__/g, esc(SITE)), 'text/html; charset=utf-8');
 
@@ -181,6 +233,7 @@ server.listen(PORT, '0.0.0.0', () => {
 const PAGE = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>__SITE__</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#d9531e"><link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
 <style>
 :root{--bg:#f6f5f1;--card:#fff;--ink:#1d1d1b;--mute:#6b6a64;--line:#e3e1d8;--acc:#d9531e;--accink:#fff}
 @media(prefers-color-scheme:dark){:root{--bg:#161614;--card:#222220;--ink:#f1efe8;--mute:#a09e94;--line:#34332f;--acc:#f07a47;--accink:#1a1a18;color-scheme:dark}}
@@ -253,5 +306,6 @@ document.getElementById('up').onclick=function(){
     .then(function(j){return cv?post('/api/games/'+j.id+'/cover',cv):null})
     .then(function(){msg.textContent='Uploaded ✓';['title','desc','file','cover'].forEach(function(i){document.getElementById(i).value=''});load()})
     .catch(function(e){msg.textContent=e.message}).then(function(){bar.style.display='none'})};
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(function(){});
 load();
 </script></body></html>`;
